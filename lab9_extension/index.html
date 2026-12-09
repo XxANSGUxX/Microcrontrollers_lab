@@ -333,8 +333,9 @@ a {
     <div class="controls" style="justify-content:center;margin:12px 0">
      <button id="headlights" aria-pressed="false">Headlights: OFF</button>
      <button id="horn" aria-pressed="false">Horn: OFF</button>
+     <button id="boost" aria-pressed="false" style="touch-action:none;user-select:none;background:#334a67">BOOST (hold)</button>
     </div>
-    <p class="note">Tap to toggle. Horn makes the Arduino LED blink at 10 Hz; headlights keep it on when the horn is off.</p>
+    <p class="note">Hold BOOST to drive straight forward without the joystick. Release to stop forward motion. Touch the joystick to cancel boost and regain manual control. Tap accessories to toggle. Horn makes the Arduino LED blink at 10 Hz; headlights keep it on when the horn is off.</p>
     <!-- These readouts are refreshed by updateDisplay(). -->
     <div class="readouts">
      <div class="readout">
@@ -371,7 +372,7 @@ a {
      </div>
     </div>
     <p class="note">
-     Release the joystick to stop movement while preserving the headlights and horn switches. STOP now clears all commands. Commands repeat every 100 ms while connected.
+     Release BOOST or the joystick to stop movement while preserving the headlights and horn switches. STOP now clears all commands. Commands repeat every 50 ms while connected.
     </p>
    </section>
    <!-- Settings and diagnostic panel: dead zone, STOP, test, log. -->
@@ -417,9 +418,9 @@ a {
 // Some HM-10-compatible modules use different identifiers: check if needed.
 const SERVICE_UUID = '0000ffe0-0000-1000-8000-00805f9b34fb';
 const CHAR_UUID = '0000ffe1-0000-1000-8000-00805f9b34fb';
-// Repeat the current command every 100 ms (nominally 10 times per second).
+// Repeat the current command every 50 ms (nominally 10 times per second).
 // Browser timers are not real-time; the Arduino should have a failsafe timeout.
-const SEND_INTERVAL_MS = 100;
+const SEND_INTERVAL_MS = 50;
 // Convenience helper: $('pan') is shorthand for document.getElementById('pan').
 const $ = id => document.getElementById(id);
 const joystick = $('joystick');
@@ -433,6 +434,7 @@ let device = null, characteristic = null, timer = null;
 // simultaneous finger from unexpectedly changing the command).
 let pan = 0, tilt = 0, commandByte = 0, activePointer = null;
 let headlightsOn = false, hornOn = false;
+let boostPointer = null;
 // Prevent overlapping asynchronous Bluetooth writes.
 let writeBusy = false;
 // Slider stores a percentage (20), while encode() needs a fraction (0.20).
@@ -456,7 +458,7 @@ function setStatus(message, online) {
    Each direction occupies one bit:
      bit 0 (0x01) LEFT        bit 1 (0x02) RIGHT
      bit 2 (0x04) FORWARD     bit 3 (0x08) BACKWARD
-   Bits 4..7 remain zero. Diagonals combine two bits using bitwise OR.
+   Bits 4 and 5 are accessories; bit 6 requests forward boost; bit 7 is reserved. Diagonals combine two bits using bitwise OR.
    The dead zone suppresses small accidental movements around the center.
    Example: forward+left => 0x04 | 0x01 = 0x05.
 */
@@ -475,6 +477,11 @@ function encode(p, t) {
 */
 function updateDisplay() {
   commandByte = encode(pan, tilt) | (headlightsOn ? 0x10 : 0) | (hornOn ? 0x20 : 0);
+  const boosting = boostPointer !== null && activePointer === null;
+  if (boosting) commandByte = (commandByte & 0x30) | 0x44;
+  $('boost').textContent = boosting ? 'BOOST ACTIVE' : 'BOOST (hold)';
+  $('boost').style.background = boosting ? '#b45309' : '#334a67';
+  $('boost').setAttribute('aria-pressed', String(boostPointer !== null));
   $('pan').textContent = pan.toFixed(2);
   $('tilt').textContent = tilt.toFixed(2);
   $('binary').textContent = '0b' + commandByte.toString(2).padStart(8, '0');
@@ -484,7 +491,7 @@ function updateDisplay() {
   if (commandByte & 8) parts.push('BACK');
   if (commandByte & 1) parts.push('LEFT');
   if (commandByte & 2) parts.push('RIGHT');
-  $('direction').textContent = (parts.join(' + ') || 'STOP') + (headlightsOn ? ' | HEADLIGHTS' : '') + (hornOn ? ' | HORN' : '');
+  $('direction').textContent = (parts.join(' + ') || 'STOP') + (headlightsOn ? ' | HEADLIGHTS' : '') + (hornOn ? ' | HORN' : '') + (boosting ? ' | BOOST' : '');
   for (const [id, on, label] of [['headlights', headlightsOn, 'Headlights'], ['horn', hornOn, 'Horn']]) {
     $(id).textContent = label + ': ' + (on ? 'ON' : 'OFF');
     $(id).setAttribute('aria-pressed', String(on));
@@ -517,7 +524,7 @@ function positionFromPointer(event) {
    The receiver must still stop on communication loss because an immediate
    STOP cannot be guaranteed to reach it (e.g., radio disconnection).
 */
-function center() { pan = 0; tilt = 0; activePointer = null; updateDisplay(); sendCommand(commandByte); }
+function center() { boostPointer = null; pan = 0; tilt = 0; activePointer = null; updateDisplay(); sendCommand(commandByte); }
 /* ================================================================
    PART 3 — TOUCH / POINTER EVENTS
    ================================================================
@@ -527,7 +534,7 @@ function center() { pan = 0; tilt = 0; activePointer = null; updateDisplay(); se
    pointercancel/lostpointercapture: also center on interruption.
    Pointer events support touch and mouse with the same code.
 */
-joystick.addEventListener('pointerdown', e => { if (activePointer !== null) return; activePointer = e.pointerId; joystick.setPointerCapture(e.pointerId); positionFromPointer(e); });
+joystick.addEventListener('pointerdown', e => { if (activePointer !== null) return; boostPointer = null; activePointer = e.pointerId; joystick.setPointerCapture(e.pointerId); positionFromPointer(e); });
 joystick.addEventListener('pointermove', e => { if (activePointer === e.pointerId) positionFromPointer(e); });
 joystick.addEventListener('pointerup', e => { if (activePointer === e.pointerId) center(); });
 joystick.addEventListener('pointercancel', e => { if (activePointer === e.pointerId) center(); });
@@ -536,6 +543,21 @@ joystick.addEventListener('lostpointercapture', () => { if (activePointer !== nu
 $('deadzone').addEventListener('input', e => { deadZone = Number(e.target.value) / 100; $('deadzoneValue').textContent = `${Math.round(deadZone * 100)}%`; updateDisplay(); });
 function allOff() { headlightsOn = false; hornOn = false; center(); }
 $('stop').addEventListener('click', allOff);
+const boostButton = $('boost');
+boostButton.addEventListener('pointerdown', e => {
+  if (boostPointer !== null || activePointer !== null) return;
+  boostPointer = e.pointerId;
+  boostButton.setPointerCapture(e.pointerId);
+  updateDisplay(); sendCommand(commandByte);
+});
+function releaseBoost(e) {
+  if (boostPointer !== e.pointerId) return;
+  boostPointer = null; updateDisplay(); sendCommand(commandByte);
+}
+for (const event of ['pointerup', 'pointercancel', 'lostpointercapture']) {
+  boostButton.addEventListener(event, releaseBoost);
+}
+window.addEventListener('blur', allOff);
 $('headlights').addEventListener('click', () => { headlightsOn = !headlightsOn; updateDisplay(); sendCommand(commandByte); });
 $('horn').addEventListener('click', () => { hornOn = !hornOn; updateDisplay(); sendCommand(commandByte); });
 // Self-test computes known directional codes without needing Bluetooth.
@@ -568,7 +590,7 @@ async function connect() {
     characteristic = await service.getCharacteristic(CHAR_UUID);
     if (!characteristic.properties.write && !characteristic.properties.writeWithoutResponse) throw new Error('FFE1 is not writable on this device');
     setStatus(`Connected: ${device.name || 'HM-10'}`, true);
-    log('Connected; sending 1-byte commands every 100 ms.');
+    log('Connected; sending 1-byte commands every 50 ms.');
     timer = setInterval(() => { if (!document.hidden) sendCommand(commandByte); }, SEND_INTERVAL_MS);
     allOff();
   } catch (err) {
